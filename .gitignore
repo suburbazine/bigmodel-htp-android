@@ -1,0 +1,7 @@
+build/
+deps/
+*.apk
+*.idsig
+*.keystore
+*.onnx
+*.bin

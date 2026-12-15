@@ -1,0 +1,426 @@
+#pragma once
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/ip.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "onnxruntime_cxx_api.h"
+
+namespace rbm {
+
+constexpr uint32_t kMagic = 0x314D4252u;  // "RBM1"
+constexpr uint32_t kFlagResetState = 1u << 0;
+constexpr uint32_t kFlagPingOnly = 1u << 2;
+
+constexpr uint32_t kStatusOk = 0;
+constexpr uint32_t kStatusPong = 1;
+constexpr uint32_t kStatusNonFinite = 2;
+constexpr uint32_t kStatusRuntimeErr = 3;
+
+constexpr size_t kNewImgBytes = 2 * 6 * 128 * 256;       // 393,216 bytes
+constexpr size_t kStateImgBytes = 2 * 5 * 6 * 128 * 256; // 1,966,080 bytes
+constexpr size_t kStateDesireElems = 132 * 1 * 8;
+constexpr size_t kStateFeatElems = 128 * 1 * 16384;
+constexpr size_t kFullOutputElems = 18452;
+constexpr uint32_t kWireOutputFloats = 2066;              // slices 0:2066 (all driving outputs, skips hidden_state)
+
+#pragma pack(push, 1)
+struct ReqHeader {
+  uint32_t magic;
+  uint32_t seq;
+  uint32_t flags;
+  uint32_t img_bytes;
+  float desire[8];
+  float traffic_conv[2];
+  float action_t[2];
+};
+
+struct RespHeader {
+  uint32_t magic;
+  uint32_t seq;
+  uint32_t status;
+  uint32_t out_floats;
+  float infer_ms;
+  float recv_ms;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(ReqHeader) == 64, "ReqHeader must be 64 bytes");
+static_assert(sizeof(RespHeader) == 24, "RespHeader must be 24 bytes");
+
+inline double now_ms() {
+  using clk = std::chrono::steady_clock;
+  return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
+}
+
+struct ServerStats {
+  uint64_t frames = 0;
+  float last_infer_ms = 0.0f;
+  float last_recv_ms = 0.0f;
+  float avg_infer_ms = 0.0f;
+  float load_ms = 0.0f;
+  bool client_connected = false;
+  bool using_shm = false;
+  bool running = false;
+};
+
+class BigModelEngine {
+ public:
+  bool init(const std::string& model_path, const std::string& qnn_lib_dir,
+            const std::string& ctx_cache_path, std::string* err_out = nullptr) {
+    try {
+      const double t0 = now_ms();
+      auto slash = model_path.find_last_of('/');
+      if (slash != std::string::npos && slash > 0) {
+        std::string parent_dir = model_path.substr(0, slash);
+        (void)chdir(parent_dir.c_str());
+      }
+      env_ = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "rbm_server");
+      Ort::SessionOptions opts;
+      opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+      opts.SetIntraOpNumThreads(4);
+      opts.SetInterOpNumThreads(1);
+
+      const std::string htp_so = qnn_lib_dir.empty() ? "./libQnnHtp.so" : (qnn_lib_dir + "/libQnnHtp.so");
+      std::unordered_map<std::string, std::string> qnn_opts = {
+        {"backend_path", htp_so},
+        {"htp_performance_mode", "burst"},
+        {"htp_graph_finalization_optimization_mode", "3"},
+        {"enable_htp_fp16_precision", "1"},
+        {"enable_htp_shared_memory_allocator", "1"},
+        {"qnn_context_priority", "high"},
+      };
+      if (!ctx_cache_path.empty()) {
+        opts.AddConfigEntry("ep.context_enable", "1");
+        opts.AddConfigEntry("ep.context_embed_mode", "0");
+        opts.AddConfigEntry("ep.context_file_path", ctx_cache_path.c_str());
+      }
+      opts.AppendExecutionProvider("QNN", qnn_opts);
+
+      session_ = std::make_unique<Ort::Session>(*env_, model_path.c_str(), opts);
+      load_ms_ = static_cast<float>(now_ms() - t0);
+
+      try {
+        shm_mem_ = std::make_unique<Ort::MemoryInfo>("QnnHtpShared", OrtDeviceAllocator, 0, OrtMemTypeCPU);
+        shm_alloc_ = std::make_unique<Ort::Allocator>(*session_, *shm_mem_);
+        using_shm_ = true;
+      } catch (const Ort::Exception&) {
+        shm_alloc_.reset();
+        using_shm_ = false;
+      }
+
+      OrtAllocator* alloc = using_shm_ ? static_cast<OrtAllocator*>(*shm_alloc_)
+                                       : static_cast<OrtAllocator*>(def_alloc_);
+
+      auto make_u8 = [&](const std::vector<int64_t>& sh) {
+        return Ort::Value::CreateTensor<uint8_t>(alloc, sh.data(), sh.size());
+      };
+      auto make_f32 = [&](const std::vector<int64_t>& sh) {
+        return Ort::Value::CreateTensor<float>(alloc, sh.data(), sh.size());
+      };
+
+      new_img_t_ = make_u8({2, 6, 128, 256});
+      desire_t_ = make_f32({8});
+      tc_t_ = make_f32({1, 2});
+      action_t_ = make_f32({1, 2});
+      state_img_t_[0] = make_u8({2, 5, 6, 128, 256});
+      state_img_t_[1] = make_u8({2, 5, 6, 128, 256});
+      state_desire_t_[0] = make_f32({132, 1, 8});
+      state_desire_t_[1] = make_f32({132, 1, 8});
+      state_feat_t_[0] = make_f32({128, 1, 16384});
+      state_feat_t_[1] = make_f32({128, 1, 16384});
+      outputs_t_ = make_f32({1, static_cast<int64_t>(kFullOutputElems)});
+
+      for (int c = 0; c < 2; ++c) {
+        int n = c ^ 1;
+        bindings_[c] = std::make_unique<Ort::IoBinding>(*session_);
+        bindings_[c]->BindInput("new_img", new_img_t_);
+        bindings_[c]->BindInput("desire", desire_t_);
+        bindings_[c]->BindInput("traffic_convention", tc_t_);
+        bindings_[c]->BindInput("action_t", action_t_);
+        bindings_[c]->BindInput("state_img_q", state_img_t_[c]);
+        bindings_[c]->BindInput("state_desire_q", state_desire_t_[c]);
+        bindings_[c]->BindInput("state_feat_q", state_feat_t_[c]);
+        bindings_[c]->BindOutput("outputs", outputs_t_);
+        bindings_[c]->BindOutput("next_state_img_q", state_img_t_[n]);
+        bindings_[c]->BindOutput("next_state_desire_q", state_desire_t_[n]);
+        bindings_[c]->BindOutput("next_state_feat_q", state_feat_t_[n]);
+      }
+
+      reset_state();
+      // Warm up HTP clocks and FastRPC mappings once.
+      std::memset(new_img_ptr(), 128, kNewImgBytes);
+      tc_ptr()[0] = 1.0f;
+      tc_ptr()[1] = 0.0f;
+      for (int i = 0; i < 3; ++i) {
+        session_->Run(run_opts_, *bindings_[cur_]);
+        cur_ ^= 1;
+      }
+      reset_state();
+      return true;
+    } catch (const std::exception& e) {
+      if (err_out) *err_out = e.what();
+      return false;
+    }
+  }
+
+  void reset_state() {
+    for (int i = 0; i < 2; ++i) {
+      std::memset(state_img_t_[i].GetTensorMutableData<uint8_t>(), 0, kStateImgBytes);
+      std::memset(state_desire_t_[i].GetTensorMutableData<float>(), 0, kStateDesireElems * sizeof(float));
+      std::memset(state_feat_t_[i].GetTensorMutableData<float>(), 0, kStateFeatElems * sizeof(float));
+    }
+    cur_ = 0;
+  }
+
+  uint8_t* new_img_ptr() { return new_img_t_.GetTensorMutableData<uint8_t>(); }
+  float* desire_ptr() { return desire_t_.GetTensorMutableData<float>(); }
+  float* tc_ptr() { return tc_t_.GetTensorMutableData<float>(); }
+  float* action_t_ptr() { return action_t_.GetTensorMutableData<float>(); }
+  const float* outputs_ptr() const { return outputs_t_.GetTensorData<float>(); }
+
+  bool run_step(float* infer_ms_out) {
+    const double t0 = now_ms();
+    session_->Run(run_opts_, *bindings_[cur_]);
+    const float dt = static_cast<float>(now_ms() - t0);
+    cur_ ^= 1;
+    if (infer_ms_out) *infer_ms_out = dt;
+    const float* out = outputs_ptr();
+    for (uint32_t i = 0; i < kWireOutputFloats; ++i) {
+      if (!std::isfinite(out[i])) return false;
+    }
+    return true;
+  }
+
+  float load_ms() const { return load_ms_; }
+  bool using_shm() const { return using_shm_; }
+
+ private:
+  std::unique_ptr<Ort::Env> env_;
+  std::unique_ptr<Ort::Session> session_;
+  std::unique_ptr<Ort::MemoryInfo> shm_mem_;
+  std::unique_ptr<Ort::Allocator> shm_alloc_;
+  Ort::AllocatorWithDefaultOptions def_alloc_;
+  Ort::RunOptions run_opts_;
+
+  Ort::Value new_img_t_{nullptr};
+  Ort::Value desire_t_{nullptr};
+  Ort::Value tc_t_{nullptr};
+  Ort::Value action_t_{nullptr};
+  Ort::Value state_img_t_[2] = {Ort::Value{nullptr}, Ort::Value{nullptr}};
+  Ort::Value state_desire_t_[2] = {Ort::Value{nullptr}, Ort::Value{nullptr}};
+  Ort::Value state_feat_t_[2] = {Ort::Value{nullptr}, Ort::Value{nullptr}};
+  Ort::Value outputs_t_{nullptr};
+  std::unique_ptr<Ort::IoBinding> bindings_[2];
+
+  int cur_ = 0;
+  float load_ms_ = 0.0f;
+  bool using_shm_ = false;
+};
+
+inline bool read_exact(int fd, void* dst, size_t n) {
+  uint8_t* p = static_cast<uint8_t*>(dst);
+  size_t got = 0;
+  while (got < n) {
+    ssize_t r = recv(fd, p + got, n - got, 0);
+    if (r <= 0) return false;
+    got += static_cast<size_t>(r);
+  }
+  return true;
+}
+
+inline bool write_exact(int fd, const void* src, size_t n) {
+  const uint8_t* p = static_cast<const uint8_t*>(src);
+  size_t sent = 0;
+  while (sent < n) {
+    ssize_t w = send(fd, p + sent, n - sent, MSG_NOSIGNAL);
+    if (w <= 0) return false;
+    sent += static_cast<size_t>(w);
+  }
+  return true;
+}
+
+inline void configure_socket(int fd) {
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef TCP_QUICKACK
+  setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#endif
+  int tos = IPTOS_LOWDELAY;
+  setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+  int buf_sz = 1024 * 1024;
+  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+  setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+}
+
+class TcpServer {
+ public:
+  static int open_listen_socket(int port) {
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) return -1;
+    int one = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    if (bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 || listen(srv, 2) < 0) {
+      close(srv);
+      return -1;
+    }
+
+    struct timeval tv{};
+    tv.tv_sec = 0;
+    tv.tv_usec = 250000;
+    setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    return srv;
+  }
+
+  bool start(BigModelEngine* engine, int port, std::atomic<bool>* stop_flag,
+             std::mutex* stats_mu = nullptr, ServerStats* stats = nullptr, bool log_stdout = true) {
+    int srv = open_listen_socket(port);
+    if (srv < 0) return false;
+    return serve_bound(srv, engine, port, stop_flag, stats_mu, stats, log_stdout);
+  }
+
+  bool serve_bound(int srv, BigModelEngine* engine, int port, std::atomic<bool>* stop_flag,
+                   std::mutex* stats_mu = nullptr, ServerStats* stats = nullptr, bool log_stdout = true) {
+
+    if (stats_mu && stats) {
+      std::lock_guard<std::mutex> lk(*stats_mu);
+      stats->running = true;
+      stats->load_ms = engine->load_ms();
+      stats->using_shm = engine->using_shm();
+    }
+    if (log_stdout) {
+      std::printf("RBM1 server listening on 0.0.0.0:%d (load=%.1fms, shm=%d)\n",
+                  port, engine->load_ms(), engine->using_shm() ? 1 : 0);
+      std::fflush(stdout);
+    }
+
+    while (!stop_flag->load()) {
+      sockaddr_in cli_addr{};
+      socklen_t cli_len = sizeof(cli_addr);
+      int cli = accept(srv, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
+      if (cli < 0) continue;
+
+      configure_socket(cli);
+      struct timeval ctv{};
+      ctv.tv_sec = 2;
+      ctv.tv_usec = 0;
+      setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &ctv, sizeof(ctv));
+
+      char ip_str[INET_ADDRSTRLEN] = {};
+      inet_ntop(AF_INET, &cli_addr.sin_addr, ip_str, sizeof(ip_str));
+      if (log_stdout) {
+        std::printf("Client connected from %s:%d\n", ip_str, ntohs(cli_addr.sin_port));
+        std::fflush(stdout);
+      }
+      if (stats_mu && stats) {
+        std::lock_guard<std::mutex> lk(*stats_mu);
+        stats->client_connected = true;
+      }
+
+      engine->reset_state();
+      double ema_infer = 0.0;
+      uint64_t sess_frames = 0;
+
+      while (!stop_flag->load()) {
+        ReqHeader req{};
+        if (!read_exact(cli, &req, sizeof(req))) break;
+        if (req.magic != kMagic) break;
+
+        if (req.flags & kFlagPingOnly) {
+          RespHeader resp{kMagic, req.seq, kStatusPong, 0, 0.0f, 0.0f};
+          if (!write_exact(cli, &resp, sizeof(resp))) break;
+          continue;
+        }
+        if (req.img_bytes != kNewImgBytes) break;
+
+        const double t_rx0 = now_ms();
+        if (!read_exact(cli, engine->new_img_ptr(), kNewImgBytes)) break;
+        const float recv_ms = static_cast<float>(now_ms() - t_rx0);
+#ifdef TCP_QUICKACK
+        int qa = 1;
+        setsockopt(cli, IPPROTO_TCP, TCP_QUICKACK, &qa, sizeof(qa));
+#endif
+        if (req.flags & kFlagResetState) {
+          engine->reset_state();
+        }
+        std::memcpy(engine->desire_ptr(), req.desire, sizeof(req.desire));
+        std::memcpy(engine->tc_ptr(), req.traffic_conv, sizeof(req.traffic_conv));
+        std::memcpy(engine->action_t_ptr(), req.action_t, sizeof(req.action_t));
+
+        float infer_ms = 0.0f;
+        bool ok = false;
+        try {
+          ok = engine->run_step(&infer_ms);
+        } catch (const std::exception&) {
+          ok = false;
+        }
+
+        RespHeader resp{};
+        resp.magic = kMagic;
+        resp.seq = req.seq;
+        resp.status = ok ? kStatusOk : kStatusNonFinite;
+        resp.out_floats = ok ? kWireOutputFloats : 0;
+        resp.infer_ms = infer_ms;
+        resp.recv_ms = recv_ms;
+
+        if (!write_exact(cli, &resp, sizeof(resp))) break;
+        if (ok && !write_exact(cli, engine->outputs_ptr(), kWireOutputFloats * sizeof(float))) break;
+
+        ++sess_frames;
+        ema_infer = (sess_frames == 1) ? infer_ms : (0.95 * ema_infer + 0.05 * infer_ms);
+        if (stats_mu && stats) {
+          std::lock_guard<std::mutex> lk(*stats_mu);
+          stats->frames++;
+          stats->last_infer_ms = infer_ms;
+          stats->last_recv_ms = recv_ms;
+          stats->avg_infer_ms = static_cast<float>(ema_infer);
+        }
+        if (log_stdout && (sess_frames % 100 == 0 || sess_frames == 1)) {
+          std::printf("  frame #%llu: recv=%.2fms infer=%.2fms (ema=%.2fms)\n",
+                      static_cast<unsigned long long>(sess_frames), recv_ms, infer_ms, ema_infer);
+          std::fflush(stdout);
+        }
+      }
+
+      close(cli);
+      if (log_stdout) {
+        std::printf("Client disconnected after %llu frames\n", static_cast<unsigned long long>(sess_frames));
+        std::fflush(stdout);
+      }
+      if (stats_mu && stats) {
+        std::lock_guard<std::mutex> lk(*stats_mu);
+        stats->client_connected = false;
+      }
+    }
+
+    close(srv);
+    if (stats_mu && stats) {
+      std::lock_guard<std::mutex> lk(*stats_mu);
+      stats->running = false;
+      stats->client_connected = false;
+    }
+    return true;
+  }
+};
+
+}  // namespace rbm
