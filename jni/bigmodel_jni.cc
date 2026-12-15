@@ -1,7 +1,9 @@
 #include <jni.h>
 #include <android/log.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -370,6 +372,8 @@ Java_com_suburbazine_bigmodel_BigModelService_nativeStart(
        engine->load_ms(), engine->using_shm() ? 1 : 0, port);
 
   g_thread = std::thread([engine, srv_fd, port]() {
+    pthread_setname_np(pthread_self(), "rbm-htp-srv");
+    (void)setpriority(PRIO_PROCESS, 0, -8);
     rbm::TcpServer srv;
     srv.serve_bound(srv_fd, engine.get(), port, &g_stop, &g_stats_mu, &g_stats, false);
     LOGI("TcpServer exited cleanly");

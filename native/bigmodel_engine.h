@@ -93,13 +93,19 @@ class BigModelEngine {
       env_ = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "rbm_server");
       Ort::SessionOptions opts;
       opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-      opts.SetIntraOpNumThreads(4);
+      // Avoid multi-thread ORT CPU spin-wait (which drove 200%+ CPU on HTP graphs
+      // and triggered Samsung SDHMS background throttling into cpuset:/abnormal).
+      opts.SetIntraOpNumThreads(1);
       opts.SetInterOpNumThreads(1);
+      opts.AddConfigEntry("session.intra_op.allow_spinning", "0");
+      opts.AddConfigEntry("session.inter_op.allow_spinning", "0");
 
       const std::string htp_so = qnn_lib_dir.empty() ? "./libQnnHtp.so" : (qnn_lib_dir + "/libQnnHtp.so");
       std::unordered_map<std::string, std::string> qnn_opts = {
         {"backend_path", htp_so},
-        {"htp_performance_mode", "burst"},
+        {"htp_performance_mode", "sustained_high_performance"},
+        {"rpc_control_latency", "100"},
+        {"rpc_polling_time", "0"},
         {"htp_graph_finalization_optimization_mode", "3"},
         {"enable_htp_fp16_precision", "1"},
         {"enable_htp_shared_memory_allocator", "1"},
@@ -322,7 +328,7 @@ class TcpServer {
 
       configure_socket(cli);
       struct timeval ctv{};
-      ctv.tv_sec = 2;
+      ctv.tv_sec = 10;
       ctv.tv_usec = 0;
       setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &ctv, sizeof(ctv));
 
