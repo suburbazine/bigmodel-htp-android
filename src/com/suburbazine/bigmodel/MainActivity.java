@@ -1,19 +1,27 @@
 package com.suburbazine.bigmodel;
 
 import android.app.Activity;
+import android.app.PictureInPictureParams;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
+import android.util.Rational;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
@@ -36,7 +44,17 @@ public class MainActivity extends Activity {
     private Button deleteBtn;
     private Button toggleBtn;
     private Button stopBtn;
+    private Button overlayPermBtn;
     private CheckBox autoStartBox;
+    private CheckBox autoPipBox;
+    private ScrollView fullView;
+    private LinearLayout pipView;
+    private TextView pipTitleView;
+    private TextView pipStatsView;
+    private boolean inPipMode = false;
+    private Boolean lastAutoPipEnabled = null;
+    private long lastEnvPollMs = 0L;
+    private String cachedEndpointText = "";
 
     private final List<ModelCatalog.Entry> catalog = new ArrayList<>();
     private ArrayAdapter<ModelCatalog.Entry> spinnerAdapter;
@@ -47,7 +65,7 @@ public class MainActivity extends Activity {
         @Override
         public void run() {
             refreshUi();
-            handler.postDelayed(this, 500);
+            handler.postDelayed(this, inPipMode ? 1000 : 500);
         }
     };
 
@@ -57,6 +75,7 @@ public class MainActivity extends Activity {
 
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Color.parseColor("#111318"));
+        fullView = scroll;
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -155,6 +174,37 @@ public class MainActivity extends Activity {
                 getPrefs().edit().putBoolean("auto_start", checked).apply());
         root.addView(autoStartBox);
 
+        autoPipBox = new CheckBox(this);
+        autoPipBox.setText("Floating mini PiP badge (optional when 'Appear on top' is granted)");
+        autoPipBox.setTextColor(Color.parseColor("#CBD5E1"));
+        autoPipBox.setTextSize(13);
+        boolean defaultPip = !Settings.canDrawOverlays(this);
+        autoPipBox.setChecked(getPrefs().getBoolean("auto_pip", defaultPip));
+        autoPipBox.setOnCheckedChangeListener((b, checked) -> {
+            getPrefs().edit().putBoolean("auto_pip", checked).apply();
+            lastAutoPipEnabled = null;
+            updateAutoPipParams();
+        });
+        root.addView(autoPipBox);
+
+        overlayPermBtn = new Button(this);
+        overlayPermBtn.setText("Enable 'Appear on top' (invisible anti-freeze keep-alive)");
+        overlayPermBtn.setTextSize(13);
+        overlayPermBtn.setAllCaps(false);
+        overlayPermBtn.setBackgroundColor(Color.parseColor("#0F766E"));
+        overlayPermBtn.setTextColor(Color.WHITE);
+        overlayPermBtn.setPadding(20, 20, 20, 20);
+        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        olp.topMargin = 10;
+        overlayPermBtn.setLayoutParams(olp);
+        overlayPermBtn.setOnClickListener(v -> {
+            Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        });
+        root.addView(overlayPermBtn);
+
         toggleBtn = new Button(this);
         toggleBtn.setTextSize(16);
         toggleBtn.setAllCaps(false);
@@ -188,12 +238,88 @@ public class MainActivity extends Activity {
         });
         root.addView(stopBtn);
 
-        setContentView(scroll);
+        pipView = new LinearLayout(this);
+        pipView.setOrientation(LinearLayout.VERTICAL);
+        pipView.setGravity(Gravity.CENTER);
+        pipView.setBackgroundColor(Color.parseColor("#111318"));
+        pipView.setPadding(16, 12, 16, 12);
+        pipView.setVisibility(View.GONE);
+
+        pipTitleView = new TextView(this);
+        pipTitleView.setText("BigModel HTP");
+        pipTitleView.setTextColor(Color.parseColor("#6CE5B1"));
+        pipTitleView.setTextSize(13);
+        pipTitleView.setTypeface(Typeface.DEFAULT_BOLD);
+        pipTitleView.setGravity(Gravity.CENTER);
+        pipView.addView(pipTitleView);
+
+        pipStatsView = new TextView(this);
+        pipStatsView.setText("Idle");
+        pipStatsView.setTextColor(Color.WHITE);
+        pipStatsView.setTextSize(12);
+        pipStatsView.setTypeface(Typeface.MONOSPACE);
+        pipStatsView.setGravity(Gravity.CENTER);
+        pipStatsView.setPadding(0, 4, 0, 0);
+        pipView.addView(pipStatsView);
+
+        FrameLayout container = new FrameLayout(this);
+        container.setBackgroundColor(Color.parseColor("#111318"));
+        container.addView(scroll, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        container.addView(pipView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        setContentView(container);
         requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
 
         loadLocalCatalog();
         refreshCatalogFromRepo();
         handleAutoStartIntent(getIntent());
+        updateAutoPipParams();
+    }
+
+    private PictureInPictureParams buildPipParams(boolean autoEnter) {
+        PictureInPictureParams.Builder b = new PictureInPictureParams.Builder()
+                .setAspectRatio(new Rational(1, 1));
+        if (Build.VERSION.SDK_INT >= 31) {
+            b.setAutoEnterEnabled(autoEnter);
+            b.setSeamlessResizeEnabled(true);
+        }
+        return b.build();
+    }
+
+    private boolean wantAutoPip() {
+        boolean defaultPip = !Settings.canDrawOverlays(this);
+        return getPrefs().getBoolean("auto_pip", defaultPip)
+                && (BigModelService.isRunning || BigModelService.isStarting);
+    }
+
+    private void updateAutoPipParams() {
+        boolean want = wantAutoPip();
+        if (lastAutoPipEnabled != null && lastAutoPipEnabled == want) return;
+        lastAutoPipEnabled = want;
+        try {
+            setPictureInPictureParams(buildPipParams(want));
+        } catch (Throwable ignored) {}
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (wantAutoPip() && !isInPictureInPictureMode()) {
+            try {
+                enterPictureInPictureMode(buildPipParams(true));
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+        inPipMode = isInPictureInPictureMode;
+        if (fullView != null) fullView.setVisibility(inPipMode ? View.GONE : View.VISIBLE);
+        if (pipView != null) pipView.setVisibility(inPipMode ? View.VISIBLE : View.GONE);
+        refreshUi();
     }
 
     @Override
@@ -203,6 +329,13 @@ public class MainActivity extends Activity {
     }
 
     private void handleAutoStartIntent(Intent intent) {
+        if (intent != null && intent.hasExtra("auto_pip")) {
+            boolean pipPref = intent.getBooleanExtra("auto_pip", true);
+            getPrefs().edit().putBoolean("auto_pip", pipPref).apply();
+            if (autoPipBox != null) autoPipBox.setChecked(pipPref);
+            lastAutoPipEnabled = null;
+            updateAutoPipParams();
+        }
         boolean extraStart = intent != null && intent.getBooleanExtra("auto_start", false);
         boolean prefStart = getPrefs().getBoolean("auto_start", false);
         String explicitModel = intent != null ? intent.getStringExtra(BigModelService.EXTRA_MODEL) : null;
@@ -348,14 +481,22 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    protected void onResume() {
-        super.onResume();
+    protected void onStart() {
+        super.onStart();
+        if (BigModelService.isRunning && !BigModelService.overlayActive && Settings.canDrawOverlays(this)
+                && !BigModelService.activeModelFile.isEmpty()) {
+            startServerWithModel(BigModelService.activeModelFile);
+        }
+        inPipMode = isInPictureInPictureMode();
+        if (fullView != null) fullView.setVisibility(inPipMode ? View.GONE : View.VISIBLE);
+        if (pipView != null) pipView.setVisibility(inPipMode ? View.VISIBLE : View.GONE);
+        handler.removeCallbacks(pollTask);
         handler.post(pollTask);
     }
 
     @Override
-    protected void onPause() {
-        super.onPause();
+    protected void onStop() {
+        super.onStop();
         handler.removeCallbacks(pollTask);
     }
 
@@ -370,18 +511,43 @@ public class MainActivity extends Activity {
     }
 
     private void refreshUi() {
+        updateAutoPipParams();
+
+        String raw = "";
+        try { raw = BigModelService.nativeGetStats(); } catch (Throwable ignored) {}
+
+        if (inPipMode) {
+            if (pipTitleView != null && pipStatsView != null) {
+                boolean connected = raw.contains("connected=1");
+                pipTitleView.setText(connected ? "HTP LIVE" : (BigModelService.isRunning ? "HTP READY" : "HTP IDLE"));
+                pipTitleView.setTextColor(Color.parseColor(connected ? "#6CE5B1" : "#FBBF24"));
+                String frames = extractStat(raw, "frames");
+                String avg = extractStat(raw, "avg");
+                String rx = extractStat(raw, "rx");
+                pipStatsView.setText(avg + "ms\nrx " + rx + "ms\n#" + frames);
+            }
+            return;
+        }
+
         if (wasDownloading && !BigModelService.isDownloading) {
             rescanLocalCompiled();
         }
         wasDownloading = BigModelService.isDownloading;
 
-        File dir = getExternalFilesDir(null);
-        String freeGb = dir != null ? String.format("  (%.1f GB free)", dir.getUsableSpace() / 1e9) : "";
-        ipView.setText("Local Endpoints (:9090)" + freeGb + "\n" + getLocalIps());
-        statusView.setText("Status: " + BigModelService.lastStatus);
+        long nowMs = System.currentTimeMillis();
+        if (cachedEndpointText.isEmpty() || (nowMs - lastEnvPollMs) >= 5000L) {
+            lastEnvPollMs = nowMs;
+            File dir = getExternalFilesDir(null);
+            String freeGb = dir != null ? String.format("  (%.1f GB free)", dir.getUsableSpace() / 1e9) : "";
+            cachedEndpointText = "Local Endpoints (:9090)" + freeGb + "\n" + getLocalIps();
+        }
+        ipView.setText(cachedEndpointText);
+        String keepAliveMode = BigModelService.overlayActive ? " [overlay keep-alive]" : "";
+        statusView.setText("Status: " + BigModelService.lastStatus + keepAliveMode);
+        if (overlayPermBtn != null) {
+            overlayPermBtn.setVisibility(Settings.canDrawOverlays(this) ? View.GONE : View.VISIBLE);
+        }
 
-        String raw = "";
-        try { raw = BigModelService.nativeGetStats(); } catch (Throwable ignored) {}
         String activeLine = BigModelService.activeModelFile.isEmpty() ? "" : ("active=" + BigModelService.activeModelFile + "\n");
         statsView.setText("Telemetry\n" + activeLine + raw.replace("|", "\n"));
 
@@ -447,5 +613,14 @@ public class MainActivity extends Activity {
             sb.append("  (ip lookup error)");
         }
         return sb.length() > 0 ? sb.toString().trim() : "  (no active IPv4 interface)";
+    }
+
+    private static String extractStat(String raw, String key) {
+        String prefix = key + "=";
+        int idx = raw.indexOf(prefix);
+        if (idx < 0) return "-";
+        int start = idx + prefix.length();
+        int end = raw.indexOf('|', start);
+        return end < 0 ? raw.substring(start) : raw.substring(start, end);
     }
 }

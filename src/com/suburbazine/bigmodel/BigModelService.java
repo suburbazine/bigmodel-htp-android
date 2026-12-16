@@ -8,11 +8,19 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
 import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
+import android.provider.Settings;
 import android.util.Log;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -29,7 +37,7 @@ public class BigModelService extends Service {
     public static final String EXTRA_DISPLAY = "display_name";
     public static final String EXTRA_PORT = "port";
 
-    private static final String CHANNEL_ID = "bigmodel_htp_channel";
+    private static final String CHANNEL_ID = "bigmodel_htp_live";
     private static final int NOTIF_ID = 9090;
 
     public static volatile String lastStatus = "Stopped";
@@ -37,10 +45,13 @@ public class BigModelService extends Service {
     public static volatile boolean isRunning = false;
     public static volatile boolean isDownloading = false;
     public static volatile boolean cancelDownload = false;
+    public static volatile boolean overlayActive = false;
     public static volatile String activeModelFile = "";
 
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private View overlayView;
 
     static {
         System.loadLibrary("onnxruntime");
@@ -276,13 +287,62 @@ public class BigModelService extends Service {
             wifiLock.setReferenceCounted(false);
             wifiLock.acquire();
         }
+        attachOverlayKeepAlive();
     }
 
     private void releaseLocks() {
+        detachOverlayKeepAlive();
         if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         wifiLock = null;
         wakeLock = null;
+    }
+
+    private void attachOverlayKeepAlive() {
+        mainHandler.post(() -> {
+            if (overlayView != null) return;
+            if (!Settings.canDrawOverlays(this)) {
+                overlayActive = false;
+                return;
+            }
+            try {
+                WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+                if (wm == null) return;
+                View v = new View(this);
+                v.setBackgroundColor(Color.TRANSPARENT);
+                WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                        1, 1,
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                        PixelFormat.TRANSLUCENT);
+                lp.gravity = Gravity.TOP | Gravity.START;
+                lp.x = 0;
+                lp.y = 0;
+                wm.addView(v, lp);
+                overlayView = v;
+                overlayActive = true;
+                Log.i("BigModelHTP", "Attached 1x1 transparent overlay keep-alive");
+            } catch (Throwable t) {
+                overlayActive = false;
+                Log.w("BigModelHTP", "Overlay keep-alive unavailable: " + t.getMessage());
+            }
+        });
+    }
+
+    private void detachOverlayKeepAlive() {
+        mainHandler.post(() -> {
+            if (overlayView != null) {
+                try {
+                    WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+                    if (wm != null) wm.removeViewImmediate(overlayView);
+                } catch (Throwable ignored) {}
+                overlayView = null;
+            }
+            overlayActive = false;
+        });
     }
 
     private void stopServerAndSelf() {
@@ -314,21 +374,28 @@ public class BigModelService extends Service {
     }
 
     private void createNotificationChannel() {
-        NotificationChannel ch = new NotificationChannel(
-                CHANNEL_ID, "BigModel HTP Server", NotificationManager.IMPORTANCE_LOW);
         NotificationManager nm = getSystemService(NotificationManager.class);
-        if (nm != null) nm.createNotificationChannel(ch);
+        if (nm == null) return;
+        nm.deleteNotificationChannel("bigmodel_htp_channel");
+        NotificationChannel ch = new NotificationChannel(
+                CHANNEL_ID, "BigModel HTP Server", NotificationManager.IMPORTANCE_DEFAULT);
+        ch.setSound(null, null);
+        ch.enableVibration(false);
+        ch.setShowBadge(false);
+        nm.createNotificationChannel(ch);
     }
 
     private Notification buildNotification(String text) {
         Intent openIntent = new Intent(this, MainActivity.class);
+        openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent pi = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("BigModel HTP v81")
                 .setContentText(text)
-                .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                .setSmallIcon(android.R.drawable.ic_menu_compass)
                 .setContentIntent(pi)
                 .setOngoing(true)
+                .setOnlyAlertOnce(true)
                 .build();
     }
 

@@ -48,7 +48,7 @@ Write-Host "1. Compiling libbigmodel_jni.so..."
 if ($LASTEXITCODE -ne 0) { throw "JNI compile failed" }
 
 Write-Host "2. Compiling Java -> DEX..."
-& $javac -source 11 -target 11 -cp $androidJar -d "$build\classes" `
+& $javac -encoding UTF-8 -source 11 -target 11 -cp $androidJar -d "$build\classes" `
   "$root\src\com\suburbazine\bigmodel\ModelCatalog.java" `
   "$root\src\com\suburbazine\bigmodel\BigModelService.java" `
   "$root\src\com\suburbazine\bigmodel\MainActivity.java"
