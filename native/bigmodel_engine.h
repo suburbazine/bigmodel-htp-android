@@ -25,7 +25,10 @@ namespace rbm {
 
 constexpr uint32_t kMagic = 0x314D4252u;  // "RBM1"
 constexpr uint32_t kFlagResetState = 1u << 0;
+constexpr uint32_t kFlagLz4 = 1u << 1;
 constexpr uint32_t kFlagPingOnly = 1u << 2;
+
+constexpr uint32_t kCapLz4 = kFlagLz4;
 
 constexpr uint32_t kStatusOk = 0;
 constexpr uint32_t kStatusPong = 1;
@@ -68,6 +71,78 @@ inline double now_ms() {
   return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
 }
 
+// Bounds-checked raw LZ4 block decoder matching LZ4_compress_fast / LZ4_compress_default.
+inline int lz4_decompress_safe(const uint8_t* src, uint8_t* dst, int src_size, int max_dst_size) {
+  if (src_size < 0 || max_dst_size < 0) return -1;
+  const uint8_t* ip = src;
+  const uint8_t* const iend = src + src_size;
+  uint8_t* op = dst;
+  uint8_t* const oend = dst + max_dst_size;
+
+  while (ip < iend) {
+    const uint8_t token = *ip++;
+    size_t lit_len = static_cast<size_t>(token >> 4);
+    if (lit_len == 15u) {
+      uint8_t s;
+      do {
+        if (ip >= iend) return -1;
+        s = *ip++;
+        lit_len += s;
+      } while (s == 255u);
+    }
+    if (lit_len > static_cast<size_t>(iend - ip) || lit_len > static_cast<size_t>(oend - op)) {
+      return -1;
+    }
+    if (lit_len > 0u) {
+      std::memcpy(op, ip, lit_len);
+      ip += lit_len;
+      op += lit_len;
+    }
+    if (ip >= iend) break;
+
+    if (static_cast<size_t>(iend - ip) < 2u) return -1;
+    const size_t offset = static_cast<size_t>(ip[0]) | (static_cast<size_t>(ip[1]) << 8);
+    ip += 2;
+    if (offset == 0u || offset > static_cast<size_t>(op - dst)) return -1;
+
+    size_t match_len = static_cast<size_t>(token & 0x0Fu) + 4u;
+    if ((token & 0x0Fu) == 15u) {
+      uint8_t s;
+      do {
+        if (ip >= iend) return -1;
+        s = *ip++;
+        match_len += s;
+      } while (s == 255u);
+    }
+    if (match_len > static_cast<size_t>(oend - op)) return -1;
+
+    const uint8_t* match = op - offset;
+    if (offset >= match_len) {
+      std::memcpy(op, match, match_len);
+      op += match_len;
+    } else if (offset == 1u) {
+      std::memset(op, *match, match_len);
+      op += match_len;
+    } else if (offset >= 8u) {
+      size_t rem = match_len;
+      while (rem >= 8u) {
+        std::memcpy(op, match, 8u);
+        op += 8u;
+        match += 8u;
+        rem -= 8u;
+      }
+      while (rem-- > 0u) {
+        *op++ = *match++;
+      }
+    } else {
+      for (size_t i = 0; i < match_len; ++i) {
+        *op++ = *match++;
+      }
+    }
+  }
+  return static_cast<int>(op - dst);
+}
+
 struct ServerStats {
   uint64_t frames = 0;
   float last_infer_ms = 0.0f;
@@ -104,8 +179,7 @@ class BigModelEngine {
       std::unordered_map<std::string, std::string> qnn_opts = {
         {"backend_path", htp_so},
         {"htp_performance_mode", "sustained_high_performance"},
-        {"rpc_control_latency", "100"},
-        {"rpc_polling_time", "0"},
+        {"rpc_control_latency", "10"},
         {"htp_graph_finalization_optimization_mode", "3"},
         {"enable_htp_fp16_precision", "1"},
         {"enable_htp_shared_memory_allocator", "1"},
@@ -346,6 +420,10 @@ class TcpServer {
       engine->reset_state();
       double ema_infer = 0.0;
       uint64_t sess_frames = 0;
+      std::vector<uint8_t> lz4_in(kNewImgBytes);
+      // Decode into L2-cached DRAM before copying to QnnHtpShared so match back-references stay fast.
+      std::vector<uint8_t> lz4_out(kNewImgBytes);
+      std::vector<uint8_t> resp_tx(sizeof(RespHeader) + kWireOutputFloats * sizeof(float));
 
       while (!stop_flag->load()) {
         ReqHeader req{};
@@ -353,14 +431,24 @@ class TcpServer {
         if (req.magic != kMagic) break;
 
         if (req.flags & kFlagPingOnly) {
-          RespHeader resp{kMagic, req.seq, kStatusPong, 0, 0.0f, 0.0f};
+          RespHeader resp{kMagic, req.seq, kStatusPong, kCapLz4, 0.0f, 0.0f};
           if (!write_exact(cli, &resp, sizeof(resp))) break;
           continue;
         }
-        if (req.img_bytes != kNewImgBytes) break;
 
         const double t_rx0 = now_ms();
-        if (!read_exact(cli, engine->new_img_ptr(), kNewImgBytes)) break;
+        if (req.flags & kFlagLz4) {
+          if (req.img_bytes == 0 || req.img_bytes > kNewImgBytes) break;
+          if (!read_exact(cli, lz4_in.data(), req.img_bytes)) break;
+          const int dec = lz4_decompress_safe(
+              lz4_in.data(), lz4_out.data(),
+              static_cast<int>(req.img_bytes), static_cast<int>(kNewImgBytes));
+          if (dec != static_cast<int>(kNewImgBytes)) break;
+          std::memcpy(engine->new_img_ptr(), lz4_out.data(), kNewImgBytes);
+        } else {
+          if (req.img_bytes != kNewImgBytes) break;
+          if (!read_exact(cli, engine->new_img_ptr(), kNewImgBytes)) break;
+        }
         const float recv_ms = static_cast<float>(now_ms() - t_rx0);
 #ifdef TCP_QUICKACK
         int qa = 1;
@@ -389,8 +477,14 @@ class TcpServer {
         resp.infer_ms = infer_ms;
         resp.recv_ms = recv_ms;
 
-        if (!write_exact(cli, &resp, sizeof(resp))) break;
-        if (ok && !write_exact(cli, engine->outputs_ptr(), kWireOutputFloats * sizeof(float))) break;
+        std::memcpy(resp_tx.data(), &resp, sizeof(resp));
+        size_t tx_bytes = sizeof(resp);
+        if (ok) {
+          const size_t out_bytes = kWireOutputFloats * sizeof(float);
+          std::memcpy(resp_tx.data() + sizeof(resp), engine->outputs_ptr(), out_bytes);
+          tx_bytes += out_bytes;
+        }
+        if (!write_exact(cli, resp_tx.data(), tx_bytes)) break;
 
         ++sess_frames;
         ema_infer = (sess_frames == 1) ? infer_ms : (0.95 * ema_infer + 0.05 * infer_ms);
