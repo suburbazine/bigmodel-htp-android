@@ -178,7 +178,7 @@ class BigModelEngine {
       const std::string htp_so = qnn_lib_dir.empty() ? "./libQnnHtp.so" : (qnn_lib_dir + "/libQnnHtp.so");
       std::unordered_map<std::string, std::string> qnn_opts = {
         {"backend_path", htp_so},
-        {"htp_performance_mode", "sustained_high_performance"},
+        {"htp_performance_mode", "burst"},
         {"rpc_control_latency", "10"},
         {"htp_graph_finalization_optimization_mode", "3"},
         {"enable_htp_fp16_precision", "1"},
