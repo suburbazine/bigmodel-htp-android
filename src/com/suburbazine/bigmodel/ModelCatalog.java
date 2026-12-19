@@ -49,6 +49,8 @@ public class ModelCatalog {
     private static final Map<String, String[]> KNOWN = new LinkedHashMap<>();
     static {
         // prefix -> { displayName, ctxFileName }
+        KNOWN.put("7b28765f", new String[]{"Impala v1.2b (7b28765f)", "model_7b28765f_htp_ctx.onnx"});
+        KNOWN.put("0468a55e", new String[]{"Impala v1.2 (0468a55e)", "model_0468a55e_htp_ctx.onnx"});
         KNOWN.put("3b61cf0d", new String[]{"Impala v1.1 (3b61cf0d)", "impala_v1_1_htp_ctx.onnx"});
         KNOWN.put("c5a2b4de", new String[]{"Impala v1.0 (c5a2b4de)", "impala_v1_0_htp_ctx.onnx"});
         KNOWN.put("96459b27", new String[]{"Springbock (96459b27)", "springbock_htp_ctx.onnx"});

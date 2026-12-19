@@ -336,13 +336,32 @@ public class MainActivity extends Activity {
             lastAutoPipEnabled = null;
             updateAutoPipParams();
         }
+        String installHf = intent != null ? intent.getStringExtra("install_hf_path") : null;
+        if (installHf != null && !installHf.isEmpty() && !BigModelService.isDownloading && !BigModelService.isStarting) {
+            String ctxFile = intent.getStringExtra(BigModelService.EXTRA_MODEL);
+            String display = intent.getStringExtra(BigModelService.EXTRA_DISPLAY);
+            if (ctxFile != null && !ctxFile.isEmpty()) {
+                getPrefs().edit().putString("selected_ctx", ctxFile).apply();
+                Intent svc = new Intent(this, BigModelService.class);
+                svc.setAction(BigModelService.ACTION_INSTALL_MODEL);
+                svc.putExtra(BigModelService.EXTRA_HF_PATH, installHf);
+                svc.putExtra(BigModelService.EXTRA_MODEL, ctxFile);
+                svc.putExtra(BigModelService.EXTRA_DISPLAY, display != null ? display : ctxFile);
+                startForegroundService(svc);
+                refreshUi();
+                return;
+            }
+        }
         boolean extraStart = intent != null && intent.getBooleanExtra("auto_start", false);
         boolean prefStart = getPrefs().getBoolean("auto_start", false);
         String explicitModel = intent != null ? intent.getStringExtra(BigModelService.EXTRA_MODEL) : null;
-        if ((extraStart || prefStart) && !BigModelService.isRunning && !BigModelService.isStarting && !BigModelService.isDownloading) {
+        boolean wantHotSwitch = extraStart && explicitModel != null && !explicitModel.equals(BigModelService.activeModelFile);
+        if ((extraStart || prefStart) && (!BigModelService.isRunning || wantHotSwitch)
+                && !BigModelService.isStarting && !BigModelService.isDownloading) {
             String target = explicitModel != null ? explicitModel
                     : getPrefs().getString("selected_ctx", "impala_v1_1_htp_ctx.onnx");
             if (ModelCatalog.isCompiledOnDisk(getExternalFilesDir(null), target)) {
+                getPrefs().edit().putString("selected_ctx", target).apply();
                 startServerWithModel(target);
             }
         }

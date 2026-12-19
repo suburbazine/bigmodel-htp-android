@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -17,6 +18,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "onnxruntime_cxx_api.h"
@@ -36,11 +38,33 @@ constexpr uint32_t kStatusNonFinite = 2;
 constexpr uint32_t kStatusRuntimeErr = 3;
 
 constexpr size_t kNewImgBytes = 2 * 6 * 128 * 256;       // 393,216 bytes
+constexpr size_t kCamFrameBytes = 6 * 128 * 256;         // 196,608 bytes per camera
+constexpr size_t kCat2ImgBytes = 24 * 128 * 256;         // 786,432 bytes ([road(t-4), road(t), wide(t-4), wide(t)])
 constexpr size_t kStateImgBytes = 2 * 5 * 6 * 128 * 256; // 1,966,080 bytes
 constexpr size_t kStateDesireElems = 132 * 1 * 8;
 constexpr size_t kStateFeatElems = 128 * 1 * 16384;
+constexpr size_t kHiddenOffset = 2066;                   // outputs[2066:18450] == hidden_state (16,384 floats)
+constexpr size_t kHiddenElems = 16384;
 constexpr size_t kFullOutputElems = 18452;
 constexpr uint32_t kWireOutputFloats = 2066;              // slices 0:2066 (all driving outputs, skips hidden_state)
+
+inline uint16_t f32_to_f16_fast(float f) {
+#if defined(__aarch64__)
+  __fp16 h = static_cast<__fp16>(f);
+  uint16_t bits = 0;
+  std::memcpy(&bits, &h, sizeof(bits));
+  return bits;
+#else
+  uint32_t x = 0;
+  std::memcpy(&x, &f, sizeof(x));
+  uint32_t sign = (x >> 16) & 0x8000u;
+  int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+  uint32_t mant = x & 0x7FFFFFu;
+  if (exp <= 0) return static_cast<uint16_t>(sign);
+  if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+#endif
+}
 
 #pragma pack(push, 1)
 struct ReqHeader {
@@ -182,6 +206,8 @@ class BigModelEngine {
         {"rpc_control_latency", "10"},
         {"htp_graph_finalization_optimization_mode", "3"},
         {"enable_htp_fp16_precision", "1"},
+        {"vtcm_mb", "8"},
+        {"extended_udma", "1"},
         {"enable_htp_shared_memory_allocator", "1"},
         {"qnn_context_priority", "high"},
       };
@@ -194,6 +220,16 @@ class BigModelEngine {
 
       session_ = std::make_unique<Ort::Session>(*env_, model_path.c_str(), opts);
       load_ms_ = static_cast<float>(now_ms() - t0);
+
+      // Auto-detect single-subgraph fast ring-buffer contexts vs legacy 7-input contexts.
+      std::unordered_set<std::string> in_names;
+      const size_t n_in = session_->GetInputCount();
+      for (size_t i = 0; i < n_in; ++i) {
+        in_names.insert(session_->GetInputNameAllocated(i, def_alloc_).get());
+      }
+      fast_ring_mode_ = (in_names.count("cat_2") && in_names.count("_to_copy") &&
+                         in_names.count("_to_copy_1") && in_names.count("traffic_convention") &&
+                         in_names.count("action_t"));
 
       try {
         shm_mem_ = std::make_unique<Ort::MemoryInfo>("QnnHtpShared", OrtDeviceAllocator, 0, OrtMemTypeCPU);
@@ -210,46 +246,72 @@ class BigModelEngine {
       auto make_u8 = [&](const std::vector<int64_t>& sh) {
         return Ort::Value::CreateTensor<uint8_t>(alloc, sh.data(), sh.size());
       };
+      auto make_f16 = [&](const std::vector<int64_t>& sh) {
+        return Ort::Value::CreateTensor<Ort::Float16_t>(alloc, sh.data(), sh.size());
+      };
       auto make_f32 = [&](const std::vector<int64_t>& sh) {
         return Ort::Value::CreateTensor<float>(alloc, sh.data(), sh.size());
       };
 
-      new_img_t_ = make_u8({2, 6, 128, 256});
-      desire_t_ = make_f32({8});
       tc_t_ = make_f32({1, 2});
       action_t_ = make_f32({1, 2});
-      state_img_t_[0] = make_u8({2, 5, 6, 128, 256});
-      state_img_t_[1] = make_u8({2, 5, 6, 128, 256});
-      state_desire_t_[0] = make_f32({132, 1, 8});
-      state_desire_t_[1] = make_f32({132, 1, 8});
-      state_feat_t_[0] = make_f32({128, 1, 16384});
-      state_feat_t_[1] = make_f32({128, 1, 16384});
       outputs_t_ = make_f32({1, static_cast<int64_t>(kFullOutputElems)});
 
-      for (int c = 0; c < 2; ++c) {
-        int n = c ^ 1;
-        bindings_[c] = std::make_unique<Ort::IoBinding>(*session_);
-        bindings_[c]->BindInput("new_img", new_img_t_);
-        bindings_[c]->BindInput("desire", desire_t_);
-        bindings_[c]->BindInput("traffic_convention", tc_t_);
-        bindings_[c]->BindInput("action_t", action_t_);
-        bindings_[c]->BindInput("state_img_q", state_img_t_[c]);
-        bindings_[c]->BindInput("state_desire_q", state_desire_t_[c]);
-        bindings_[c]->BindInput("state_feat_q", state_feat_t_[c]);
-        bindings_[c]->BindOutput("outputs", outputs_t_);
-        bindings_[c]->BindOutput("next_state_img_q", state_img_t_[n]);
-        bindings_[c]->BindOutput("next_state_desire_q", state_desire_t_[n]);
-        bindings_[c]->BindOutput("next_state_feat_q", state_feat_t_[n]);
+      if (fast_ring_mode_) {
+        cat_2_t_ = make_u8({1, 24, 128, 256});
+        des_f16_t_ = make_f16({1, 33, 8});
+        feat_f16_t_ = make_f16({1, 32, 32, 512});
+
+        new_img_stage_.assign(kNewImgBytes, 0);
+        desire_stage_.assign(8, 0.0f);
+        img_ring_.assign(5 * kNewImgBytes, 0);
+        des_ring_.assign(132 * 8, 0.0f);
+        feat_ring_.assign(128 * kHiddenElems, 0);
+
+        bindings_[0] = std::make_unique<Ort::IoBinding>(*session_);
+        bindings_[0]->BindInput("cat_2", cat_2_t_);
+        bindings_[0]->BindInput("_to_copy", des_f16_t_);
+        bindings_[0]->BindInput("_to_copy_1", feat_f16_t_);
+        bindings_[0]->BindInput("traffic_convention", tc_t_);
+        bindings_[0]->BindInput("action_t", action_t_);
+        bindings_[0]->BindOutput("outputs", outputs_t_);
+      } else {
+        new_img_t_ = make_u8({2, 6, 128, 256});
+        desire_t_ = make_f32({8});
+        state_img_t_[0] = make_u8({2, 5, 6, 128, 256});
+        state_img_t_[1] = make_u8({2, 5, 6, 128, 256});
+        state_desire_t_[0] = make_f32({132, 1, 8});
+        state_desire_t_[1] = make_f32({132, 1, 8});
+        state_feat_t_[0] = make_f32({128, 1, 16384});
+        state_feat_t_[1] = make_f32({128, 1, 16384});
+
+        for (int c = 0; c < 2; ++c) {
+          int n = c ^ 1;
+          bindings_[c] = std::make_unique<Ort::IoBinding>(*session_);
+          bindings_[c]->BindInput("new_img", new_img_t_);
+          bindings_[c]->BindInput("desire", desire_t_);
+          bindings_[c]->BindInput("traffic_convention", tc_t_);
+          bindings_[c]->BindInput("action_t", action_t_);
+          bindings_[c]->BindInput("state_img_q", state_img_t_[c]);
+          bindings_[c]->BindInput("state_desire_q", state_desire_t_[c]);
+          bindings_[c]->BindInput("state_feat_q", state_feat_t_[c]);
+          bindings_[c]->BindOutput("outputs", outputs_t_);
+          bindings_[c]->BindOutput("next_state_img_q", state_img_t_[n]);
+          bindings_[c]->BindOutput("next_state_desire_q", state_desire_t_[n]);
+          bindings_[c]->BindOutput("next_state_feat_q", state_feat_t_[n]);
+        }
       }
 
       reset_state();
       // Warm up HTP clocks and FastRPC mappings once.
       std::memset(new_img_ptr(), 128, kNewImgBytes);
+      std::memset(desire_ptr(), 0, 8 * sizeof(float));
       tc_ptr()[0] = 1.0f;
       tc_ptr()[1] = 0.0f;
+      action_t_ptr()[0] = 0.0f;
+      action_t_ptr()[1] = 0.0f;
       for (int i = 0; i < 3; ++i) {
-        session_->Run(run_opts_, *bindings_[cur_]);
-        cur_ ^= 1;
+        (void)run_step(nullptr);
       }
       reset_state();
       return true;
@@ -260,25 +322,88 @@ class BigModelEngine {
   }
 
   void reset_state() {
-    for (int i = 0; i < 2; ++i) {
-      std::memset(state_img_t_[i].GetTensorMutableData<uint8_t>(), 0, kStateImgBytes);
-      std::memset(state_desire_t_[i].GetTensorMutableData<float>(), 0, kStateDesireElems * sizeof(float));
-      std::memset(state_feat_t_[i].GetTensorMutableData<float>(), 0, kStateFeatElems * sizeof(float));
+    if (fast_ring_mode_) {
+      std::memset(img_ring_.data(), 0, img_ring_.size());
+      std::memset(des_ring_.data(), 0, des_ring_.size() * sizeof(float));
+      std::memset(feat_ring_.data(), 0, feat_ring_.size() * sizeof(uint16_t));
+      img_head_ = 0;
+      des_head_ = 0;
+      feat_head_ = 0;
+    } else {
+      for (int i = 0; i < 2; ++i) {
+        std::memset(state_img_t_[i].GetTensorMutableData<uint8_t>(), 0, kStateImgBytes);
+        std::memset(state_desire_t_[i].GetTensorMutableData<float>(), 0, kStateDesireElems * sizeof(float));
+        std::memset(state_feat_t_[i].GetTensorMutableData<float>(), 0, kStateFeatElems * sizeof(float));
+      }
+      cur_ = 0;
     }
-    cur_ = 0;
   }
 
-  uint8_t* new_img_ptr() { return new_img_t_.GetTensorMutableData<uint8_t>(); }
-  float* desire_ptr() { return desire_t_.GetTensorMutableData<float>(); }
+  uint8_t* new_img_ptr() {
+    return fast_ring_mode_ ? new_img_stage_.data() : new_img_t_.GetTensorMutableData<uint8_t>();
+  }
+  float* desire_ptr() {
+    return fast_ring_mode_ ? desire_stage_.data() : desire_t_.GetTensorMutableData<float>();
+  }
   float* tc_ptr() { return tc_t_.GetTensorMutableData<float>(); }
   float* action_t_ptr() { return action_t_.GetTensorMutableData<float>(); }
   const float* outputs_ptr() const { return outputs_t_.GetTensorData<float>(); }
 
   bool run_step(float* infer_ms_out) {
     const double t0 = now_ms();
-    session_->Run(run_opts_, *bindings_[cur_]);
+    if (fast_ring_mode_) {
+      // 1. Image ring buffer: append new_img [road, wide] and pack cat_2 = [road(t-4), road(t), wide(t-4), wide(t)].
+      const int cur = img_head_;
+      const int prev4 = (cur + 1) % 5;
+      uint8_t* dst_slot = img_ring_.data() + static_cast<size_t>(cur) * kNewImgBytes;
+      const uint8_t* prev_slot = img_ring_.data() + static_cast<size_t>(prev4) * kNewImgBytes;
+      std::memcpy(dst_slot, new_img_stage_.data(), kNewImgBytes);
+      uint8_t* cat2 = cat_2_t_.GetTensorMutableData<uint8_t>();
+      std::memcpy(cat2 + 0 * kCamFrameBytes, prev_slot + 0 * kCamFrameBytes, kCamFrameBytes);
+      std::memcpy(cat2 + 1 * kCamFrameBytes, dst_slot  + 0 * kCamFrameBytes, kCamFrameBytes);
+      std::memcpy(cat2 + 2 * kCamFrameBytes, prev_slot + 1 * kCamFrameBytes, kCamFrameBytes);
+      std::memcpy(cat2 + 3 * kCamFrameBytes, dst_slot  + 1 * kCamFrameBytes, kCamFrameBytes);
+      img_head_ = prev4;
+
+      // 2. Desire ring buffer: append desire[8], max-pool every 4 frames -> _to_copy [1, 33, 8] FP16.
+      std::memcpy(des_ring_.data() + static_cast<size_t>(des_head_) * 8, desire_stage_.data(), 8 * sizeof(float));
+      des_head_ = (des_head_ + 1) % 132;
+      auto* des_out = des_f16_t_.GetTensorMutableData<Ort::Float16_t>();
+      for (int g = 0; g < 33; ++g) {
+        const float* p0 = des_ring_.data() + static_cast<size_t>((des_head_ + g * 4 + 0) % 132) * 8;
+        const float* p1 = des_ring_.data() + static_cast<size_t>((des_head_ + g * 4 + 1) % 132) * 8;
+        const float* p2 = des_ring_.data() + static_cast<size_t>((des_head_ + g * 4 + 2) % 132) * 8;
+        const float* p3 = des_ring_.data() + static_cast<size_t>((des_head_ + g * 4 + 3) % 132) * 8;
+        for (int c = 0; c < 8; ++c) {
+          float m = std::max(std::max(p0[c], p1[c]), std::max(p2[c], p3[c]));
+          des_out[g * 8 + c].val = f32_to_f16_fast(m);
+        }
+      }
+
+      // 3. Feature ring buffer: gather every 4th slot (32 x 32KB = 1 MB) -> _to_copy_1 [1, 32, 32, 512] FP16.
+      auto* feat_out = feat_f16_t_.GetTensorMutableData<Ort::Float16_t>();
+      for (int j = 0; j < 32; ++j) {
+        const int slot = (feat_head_ + j * 4) & 127;
+        std::memcpy(feat_out + static_cast<size_t>(j) * kHiddenElems,
+                    feat_ring_.data() + static_cast<size_t>(slot) * kHiddenElems,
+                    kHiddenElems * sizeof(uint16_t));
+      }
+
+      // 4. Single fused HTP EPContext call!
+      session_->Run(run_opts_, *bindings_[0]);
+
+      // 5. Append outputs[2066:18450] (hidden_state) as FP16 into feature ring buffer.
+      const float* hid = outputs_ptr() + kHiddenOffset;
+      uint16_t* dst_feat = feat_ring_.data() + static_cast<size_t>(feat_head_) * kHiddenElems;
+      for (size_t i = 0; i < kHiddenElems; ++i) {
+        dst_feat[i] = f32_to_f16_fast(hid[i]);
+      }
+      feat_head_ = (feat_head_ + 1) & 127;
+    } else {
+      session_->Run(run_opts_, *bindings_[cur_]);
+      cur_ ^= 1;
+    }
     const float dt = static_cast<float>(now_ms() - t0);
-    cur_ ^= 1;
     if (infer_ms_out) *infer_ms_out = dt;
     const float* out = outputs_ptr();
     for (uint32_t i = 0; i < kWireOutputFloats; ++i) {
@@ -289,6 +414,7 @@ class BigModelEngine {
 
   float load_ms() const { return load_ms_; }
   bool using_shm() const { return using_shm_; }
+  bool fast_ring_mode() const { return fast_ring_mode_; }
 
  private:
   std::unique_ptr<Ort::Env> env_;
@@ -305,8 +431,22 @@ class BigModelEngine {
   Ort::Value state_img_t_[2] = {Ort::Value{nullptr}, Ort::Value{nullptr}};
   Ort::Value state_desire_t_[2] = {Ort::Value{nullptr}, Ort::Value{nullptr}};
   Ort::Value state_feat_t_[2] = {Ort::Value{nullptr}, Ort::Value{nullptr}};
+  Ort::Value cat_2_t_{nullptr};
+  Ort::Value des_f16_t_{nullptr};
+  Ort::Value feat_f16_t_{nullptr};
   Ort::Value outputs_t_{nullptr};
   std::unique_ptr<Ort::IoBinding> bindings_[2];
+
+  // Cached-DRAM staging & ring buffers for single-subgraph fast mode.
+  std::vector<uint8_t> new_img_stage_;
+  std::vector<float> desire_stage_;
+  std::vector<uint8_t> img_ring_;
+  std::vector<float> des_ring_;
+  std::vector<uint16_t> feat_ring_;
+  int img_head_ = 0;
+  int des_head_ = 0;
+  int feat_head_ = 0;
+  bool fast_ring_mode_ = false;
 
   int cur_ = 0;
   float load_ms_ = 0.0f;
