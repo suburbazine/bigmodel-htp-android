@@ -71,7 +71,7 @@ public class ModelCatalog {
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(connectMs);
             conn.setReadTimeout(readMs);
-            conn.setRequestProperty("User-Agent", "BigModelHTP/1.1");
+            conn.setRequestProperty("User-Agent", "BigModelHTP/1.2");
             int code = conn.getResponseCode();
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 String loc = conn.getHeaderField("Location");

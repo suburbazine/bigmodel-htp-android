@@ -4,9 +4,9 @@ Android foreground service and ONNX Runtime QNN Hexagon HTP v81 inference server
 
 ## Features
 
-- Native Hugging Face model browser for `commaai/openpilot_driving_models` (Impala v1.1, Impala v1.0, Springbock, Warthog, and auto-discovery of future checkpoints).
-- On-device ONNX sanitization (`org.tinygrad:Contiguous` to `Identity` via streaming `mmap`, under 4 MB RAM) and Hexagon HTP v81 FP16 context compilation.
-- Zero-copy `QnnHtpShared` ping-pong state buffers (~30–32 ms HTP inference, 20 Hz real-time over USB-C CDC-ECM).
+- Native Hugging Face model browser for `commaai/openpilot_driving_models` (Impala v1.2b, Impala v1.2, Impala v1.1, Impala v1.0, Springbock, Warthog, and auto-discovery of future checkpoints).
+- On-device ONNX sanitization (`org.tinygrad:Contiguous` to `Identity`, negative `Gather`/`GatherND` index canonicalization, and temporal state-queue stripping into a single fused HTP EPContext subgraph via streaming `mmap`, under 8 MB RAM) and Hexagon HTP v81 FP16 context compilation (`vtcm_mb=8`, `extended_udma=1`).
+- Zero-copy `QnnHtpShared` / cached-DRAM C++ ring-buffer execution (fast single-subgraph mode with automatic legacy 7-input fallback, 20 Hz real-time over USB-C CDC-ECM).
 - `RBM1` binary TCP protocol on port `:9090` (`TCP_NODELAY`, `TCP_QUICKACK`, `IPTOS_LOWDELAY`, 8,264-byte wire output slice).
 - `specialUse` foreground service (no Android 15/16 6-hour `dataSync` cap) with `PARTIAL_WAKE_LOCK`, `WIFI_MODE_FULL_LOW_LATENCY`, and optional auto-start for Samsung Modes & Routines.
 
@@ -17,7 +17,7 @@ Android foreground service and ONNX Runtime QNN Hexagon HTP v81 inference server
 
 ## Quick Install
 
-Download `BigModelHTP-s26-v1.1.apk` from Releases, install on the phone, pick a model (for example Impala v1.1), tap **Download** to compile on-device (~45 s), and tap **Start Server**.
+Download `BigModelHTP-s26-v1.2.apk` from Releases, install on the phone, pick a model (for example Impala v1.2b), tap **Download** to compile on-device (~45 s), and tap **Start Server**.
 
 ## Building From Source
 

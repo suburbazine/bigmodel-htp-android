@@ -3,7 +3,7 @@ param(
   [string]$JavaHome = $env:JAVA_HOME,
   [string]$BuildToolsVer = "36.0.0",
   [string]$NdkVer = "28.2.13676358",
-  [string]$OutApk = "BigModelHTP-s26-v1.1.apk"
+  [string]$OutApk = "BigModelHTP-s26-v1.2.apk"
 )
 
 if (-not $SdkRoot) { $SdkRoot = Join-Path $env:LOCALAPPDATA "Android\Sdk" }
