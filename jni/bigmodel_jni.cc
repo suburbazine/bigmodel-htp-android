@@ -819,15 +819,33 @@ Java_com_suburbazine_bigmodel_BigModelService_nativeGetStats(JNIEnv* env, jclass
     s = g_stats;
     err = g_last_err;
   }
-  char buf[512];
+  const double idle_ms = (s.client_connected && s.last_frame_ts_ms > 0.0)
+      ? std::max(0.0, rbm::now_ms() - s.last_frame_ts_ms)
+      : 0.0;
+  char buf[768];
   std::snprintf(buf, sizeof(buf),
-                "running=%d|connected=%d|frames=%llu|infer=%.2f|avg=%.2f|rx=%.2f|load=%.1f|shm=%d|err=%s",
+                "running=%d|connected=%d|frames=%llu|infer=%.2f|avg=%.2f|rx=%.2f|avg_rx=%.2f|"
+                "max_rx=%.2f|max_infer=%.2f|max_gap=%.1f|fps=%.2f|mbps=%.0f|"
+                "drops=%llu|drops10=%u|reconn=%u|reconn60=%u|nf_err=%u|idle=%.0f|"
+                "load=%.1f|shm=%d|err=%s",
                 s.running ? 1 : 0,
                 s.client_connected ? 1 : 0,
                 static_cast<unsigned long long>(s.frames),
                 s.last_infer_ms,
                 s.avg_infer_ms,
                 s.last_recv_ms,
+                s.avg_recv_ms,
+                s.max_recv_10s_ms,
+                s.max_infer_10s_ms,
+                s.max_gap_10s_ms,
+                s.fps,
+                s.link_mbps,
+                static_cast<unsigned long long>(s.total_drops),
+                s.recent_drops_10s,
+                s.reconnects,
+                s.recent_reconnects_60s,
+                s.non_finite_errs,
+                idle_ms,
                 s.load_ms,
                 s.using_shm ? 1 : 0,
                 err.c_str());

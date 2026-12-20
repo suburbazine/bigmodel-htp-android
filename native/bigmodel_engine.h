@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -172,6 +173,18 @@ struct ServerStats {
   float last_infer_ms = 0.0f;
   float last_recv_ms = 0.0f;
   float avg_infer_ms = 0.0f;
+  float avg_recv_ms = 0.0f;
+  float max_infer_10s_ms = 0.0f;
+  float max_recv_10s_ms = 0.0f;
+  float max_gap_10s_ms = 0.0f;
+  float fps = 0.0f;
+  float link_mbps = 0.0f;
+  uint64_t total_drops = 0;
+  uint32_t recent_drops_10s = 0;
+  uint32_t reconnects = 0;
+  uint32_t recent_reconnects_60s = 0;
+  uint32_t non_finite_errs = 0;
+  double last_frame_ts_ms = 0.0;
   float load_ms = 0.0f;
   bool client_connected = false;
   bool using_shm = false;
@@ -534,6 +547,16 @@ class TcpServer {
       std::fflush(stdout);
     }
 
+    struct FrameSample {
+      double ts_ms;
+      float recv_ms;
+      float infer_ms;
+      float gap_ms;
+      uint32_t dropped;
+    };
+    uint32_t data_sessions = 0;
+    std::deque<double> reconnect_times_ms;
+
     while (!stop_flag->load()) {
       sockaddr_in cli_addr{};
       socklen_t cli_len = sizeof(cli_addr);
@@ -552,14 +575,13 @@ class TcpServer {
         std::printf("Client connected from %s:%d\n", ip_str, ntohs(cli_addr.sin_port));
         std::fflush(stdout);
       }
-      if (stats_mu && stats) {
-        std::lock_guard<std::mutex> lk(*stats_mu);
-        stats->client_connected = true;
-      }
 
       engine->reset_state();
       double ema_infer = 0.0;
+      double ema_recv = 0.0;
+      double prev_frame_ms = 0.0;
       uint64_t sess_frames = 0;
+      std::deque<FrameSample> win10s;
       std::vector<uint8_t> lz4_in(kNewImgBytes);
       // Decode into L2-cached DRAM before copying to QnnHtpShared so match back-references stay fast.
       std::vector<uint8_t> lz4_out(kNewImgBytes);
@@ -576,7 +598,8 @@ class TcpServer {
           continue;
         }
 
-        const double t_rx0 = now_ms();
+        const double t_frame_ms = now_ms();
+        const double t_rx0 = t_frame_ms;
         if (req.flags & kFlagLz4) {
           if (req.img_bytes == 0 || req.img_bytes > kNewImgBytes) break;
           if (!read_exact(cli, lz4_in.data(), req.img_bytes)) break;
@@ -627,17 +650,82 @@ class TcpServer {
         if (!write_exact(cli, resp_tx.data(), tx_bytes)) break;
 
         ++sess_frames;
+        if (sess_frames == 1) {
+          ++data_sessions;
+          if (data_sessions > 1) {
+            reconnect_times_ms.push_back(t_frame_ms);
+          }
+        }
+        while (!reconnect_times_ms.empty() && (t_frame_ms - reconnect_times_ms.front()) > 60000.0) {
+          reconnect_times_ms.pop_front();
+        }
+
+        float gap_ms = 0.0f;
+        uint32_t dropped = 0;
+        if (sess_frames > 1 && prev_frame_ms > 0.0 && !(req.flags & kFlagResetState)) {
+          gap_ms = static_cast<float>(t_frame_ms - prev_frame_ms);
+          if (gap_ms > 85.0f) {
+            long missed = std::lround(gap_ms / 50.0) - 1L;
+            dropped = static_cast<uint32_t>(missed > 1L ? missed : 1L);
+          }
+        }
+        prev_frame_ms = t_frame_ms;
+
+        win10s.push_back(FrameSample{t_frame_ms, recv_ms, infer_ms, gap_ms, dropped});
+        while (!win10s.empty() && (t_frame_ms - win10s.front().ts_ms) > 10000.0) {
+          win10s.pop_front();
+        }
+
+        float max_rx_10s = 0.0f;
+        float max_inf_10s = 0.0f;
+        float max_gap_10s = 0.0f;
+        uint32_t drops_10s = 0;
+        double fps_first_ts = -1.0;
+        uint32_t fps_cnt = 0;
+        for (const auto& smp : win10s) {
+          if (smp.recv_ms > max_rx_10s) max_rx_10s = smp.recv_ms;
+          if (smp.infer_ms > max_inf_10s) max_inf_10s = smp.infer_ms;
+          if (smp.gap_ms > max_gap_10s) max_gap_10s = smp.gap_ms;
+          drops_10s += smp.dropped;
+          if ((t_frame_ms - smp.ts_ms) <= 2000.0) {
+            if (fps_first_ts < 0.0) fps_first_ts = smp.ts_ms;
+            ++fps_cnt;
+          }
+        }
+        float rolling_fps = 0.0f;
+        if (fps_cnt >= 2 && (t_frame_ms - fps_first_ts) >= 200.0) {
+          rolling_fps = static_cast<float>((static_cast<double>(fps_cnt - 1u) * 1000.0) / (t_frame_ms - fps_first_ts));
+        }
+
         ema_infer = (sess_frames == 1) ? infer_ms : (0.95 * ema_infer + 0.05 * infer_ms);
+        ema_recv = (sess_frames == 1) ? recv_ms : (0.90 * ema_recv + 0.10 * recv_ms);
+        const float link_mbps = (ema_recv > 0.05)
+            ? static_cast<float>((static_cast<double>(req.img_bytes) * 8.0) / (ema_recv * 1000.0))
+            : 0.0f;
+
         if (stats_mu && stats) {
           std::lock_guard<std::mutex> lk(*stats_mu);
+          stats->client_connected = true;
           stats->frames++;
           stats->last_infer_ms = infer_ms;
           stats->last_recv_ms = recv_ms;
           stats->avg_infer_ms = static_cast<float>(ema_infer);
+          stats->avg_recv_ms = static_cast<float>(ema_recv);
+          stats->max_infer_10s_ms = max_inf_10s;
+          stats->max_recv_10s_ms = max_rx_10s;
+          stats->max_gap_10s_ms = max_gap_10s;
+          stats->fps = rolling_fps;
+          stats->link_mbps = link_mbps;
+          stats->total_drops += dropped;
+          stats->recent_drops_10s = drops_10s;
+          stats->reconnects = (data_sessions > 1) ? (data_sessions - 1u) : 0u;
+          stats->recent_reconnects_60s = static_cast<uint32_t>(reconnect_times_ms.size());
+          if (!ok) stats->non_finite_errs++;
+          stats->last_frame_ts_ms = t_frame_ms;
         }
         if (log_stdout && (sess_frames % 100 == 0 || sess_frames == 1)) {
-          std::printf("  frame #%llu: recv=%.2fms infer=%.2fms (ema=%.2fms)\n",
-                      static_cast<unsigned long long>(sess_frames), recv_ms, infer_ms, ema_infer);
+          std::printf("  frame #%llu: fps=%.2f recv=%.2fms infer=%.2fms (ema=%.2fms) drops10=%u\n",
+                      static_cast<unsigned long long>(sess_frames), rolling_fps, recv_ms, infer_ms, ema_infer, drops_10s);
           std::fflush(stdout);
         }
       }
@@ -650,6 +738,12 @@ class TcpServer {
       if (stats_mu && stats) {
         std::lock_guard<std::mutex> lk(*stats_mu);
         stats->client_connected = false;
+        stats->fps = 0.0f;
+        stats->max_infer_10s_ms = 0.0f;
+        stats->max_recv_10s_ms = 0.0f;
+        stats->max_gap_10s_ms = 0.0f;
+        stats->recent_drops_10s = 0;
+        stats->last_frame_ts_ms = 0.0;
       }
     }
 

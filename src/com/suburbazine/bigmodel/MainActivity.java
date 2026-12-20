@@ -12,6 +12,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Rational;
 import android.view.Gravity;
@@ -37,6 +38,7 @@ import java.util.List;
 public class MainActivity extends Activity {
     private TextView statusView;
     private TextView ipView;
+    private TextView healthView;
     private TextView statsView;
     private Spinner modelSpinner;
     private Button refreshBtn;
@@ -60,12 +62,20 @@ public class MainActivity extends Activity {
     private ArrayAdapter<ModelCatalog.Entry> spinnerAdapter;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean wasDownloading = false;
+    private long nextPollUptimeMs = 0L;
 
     private final Runnable pollTask = new Runnable() {
         @Override
         public void run() {
             refreshUi();
-            handler.postDelayed(this, inPipMode ? 1000 : 500);
+            long periodMs = inPipMode ? 1000L : 500L;
+            long nowUp = SystemClock.uptimeMillis();
+            if (nextPollUptimeMs <= 0L || (nowUp - nextPollUptimeMs) > periodMs * 2L) {
+                nextPollUptimeMs = nowUp + periodMs;
+            } else {
+                nextPollUptimeMs += periodMs;
+            }
+            handler.postAtTime(this, nextPollUptimeMs);
         }
     };
 
@@ -162,6 +172,10 @@ public class MainActivity extends Activity {
         deleteBtn.setOnClickListener(v -> onDeleteClicked());
         row.addView(deleteBtn);
         root.addView(row);
+
+        healthView = makeCard(root, "#1E293B", "#94A3B8", 15);
+        healthView.setTypeface(Typeface.DEFAULT_BOLD);
+        healthView.setText("STOPPED");
 
         statsView = makeCard(root, "#1A1F2A", "#CBD5E1", 13);
 
@@ -510,6 +524,7 @@ public class MainActivity extends Activity {
         if (fullView != null) fullView.setVisibility(inPipMode ? View.GONE : View.VISIBLE);
         if (pipView != null) pipView.setVisibility(inPipMode ? View.VISIBLE : View.GONE);
         handler.removeCallbacks(pollTask);
+        nextPollUptimeMs = 0L;
         handler.post(pollTask);
     }
 
@@ -517,6 +532,7 @@ public class MainActivity extends Activity {
     protected void onStop() {
         super.onStop();
         handler.removeCallbacks(pollTask);
+        nextPollUptimeMs = 0L;
     }
 
     private void rescanLocalCompiled() {
@@ -535,15 +551,125 @@ public class MainActivity extends Activity {
         String raw = "";
         try { raw = BigModelService.nativeGetStats(); } catch (Throwable ignored) {}
 
+        boolean running = extractLong(raw, "running", 0L) == 1L;
+        boolean connected = extractLong(raw, "connected", 0L) == 1L;
+        long frames = extractLong(raw, "frames", 0L);
+        double avgInfer = extractDouble(raw, "avg", 0.0);
+        double maxInfer = extractDouble(raw, "max_infer", 0.0);
+        double avgRx = extractDouble(raw, "avg_rx", extractDouble(raw, "rx", 0.0));
+        double maxRx = extractDouble(raw, "max_rx", 0.0);
+        double maxGap = extractDouble(raw, "max_gap", 0.0);
+        double fps = extractDouble(raw, "fps", 0.0);
+        double mbps = extractDouble(raw, "mbps", 0.0);
+        long drops = extractLong(raw, "drops", 0L);
+        long drops10 = extractLong(raw, "drops10", 0L);
+        long reconn = extractLong(raw, "reconn", 0L);
+        long reconn60 = extractLong(raw, "reconn60", 0L);
+        long nfErr = extractLong(raw, "nf_err", 0L);
+        double idleMs = extractDouble(raw, "idle", 0.0);
+        double loadMs = extractDouble(raw, "load", 0.0);
+        boolean shm = extractLong(raw, "shm", 0L) == 1L;
+        String errStr = extractStat(raw, "err");
+        if ("-".equals(errStr)) errStr = "";
+
+        // Classify root-cause link / phone / drop health
+        String bannerText;
+        String bannerBg;
+        String bannerFg;
+        String pipTitle;
+        String pipColor;
+        String usbTag;
+        String phoneTag;
+
+        if (avgRx <= 0.01) {
+            usbTag = "--";
+        } else if (reconn60 >= 2) {
+            usbTag = "FLAPPING";
+        } else if (avgRx > 8.5) {
+            usbTag = "USB2/SLOW";
+        } else if (maxRx > 20.0) {
+            usbTag = "SPIKY";
+        } else {
+            usbTag = "USB3 OK";
+        }
+
+        double budgetPct = (avgInfer + avgRx) * 2.0; // % of 50 ms (20 Hz) frame budget
+        if (avgInfer <= 0.01) {
+            phoneTag = "--";
+        } else if (nfErr > 0) {
+            phoneTag = "NaN ERR";
+        } else if (avgInfer > 39.0 || maxInfer > 47.0) {
+            phoneTag = "THROTTLED";
+        } else {
+            phoneTag = "HTP OK";
+        }
+
+        if (!running && !BigModelService.isRunning) {
+            bannerText = "STOPPED";
+            bannerBg = "#1E293B";
+            bannerFg = "#94A3B8";
+            pipTitle = "HTP IDLE";
+            pipColor = "#94A3B8";
+        } else if (!connected) {
+            bannerText = "READY — Waiting for Comma Four";
+            bannerBg = "#451A03";
+            bannerFg = "#FCD34D";
+            pipTitle = "HTP READY";
+            pipColor = "#FBBF24";
+        } else if (frames < 5 || (fps < 0.1 && idleMs < 600.0)) {
+            bannerText = "CONNECTING / WARMING UP...";
+            bannerBg = "#0C4A6E";
+            bannerFg = "#7DD3FC";
+            pipTitle = "HTP WARM";
+            pipColor = "#38BDF8";
+        } else if (idleMs > 600.0) {
+            bannerText = String.format("LINK STALLED — No frames for %.1fs", idleMs / 1000.0);
+            bannerBg = "#7F1D1D";
+            bannerFg = "#FCA5A5";
+            pipTitle = "STALLED";
+            pipColor = "#EF4444";
+        } else if (reconn60 >= 2) {
+            bannerText = String.format("USB CABLE FLAPPING (%d reconnects/min)", reconn60);
+            bannerBg = "#7F1D1D";
+            bannerFg = "#FCA5A5";
+            pipTitle = "USB FLAP";
+            pipColor = "#EF4444";
+        } else if (avgRx > 8.5 || maxRx > 20.0) {
+            bannerText = String.format("CHECK USB CABLE — %s (rx %.1fms / %.0f Mbps)", usbTag, avgRx, mbps);
+            bannerBg = "#7C2D12";
+            bannerFg = "#FDBA74";
+            pipTitle = "USB SLOW";
+            pipColor = "#F97316";
+        } else if (avgInfer > 39.0 || maxInfer > 47.0 || nfErr > 0) {
+            bannerText = String.format("PHONE HTP SLOW — %s (infer %.1fms, max %.1fms)", phoneTag, avgInfer, maxInfer);
+            bannerBg = "#7C2D12";
+            bannerFg = "#FDBA74";
+            pipTitle = "HTP SLOW";
+            pipColor = "#F97316";
+        } else if (drops10 > 0 || (fps > 0.1 && fps < 19.2)) {
+            bannerText = String.format("FRAME DROPS — %.1f fps (%d in 10s, USB & HTP OK)", fps, drops10);
+            bannerBg = "#7C2D12";
+            bannerFg = "#FDBA74";
+            pipTitle = "DROPS";
+            pipColor = "#F97316";
+        } else {
+            bannerText = "ALL GOOD — USB 3.0 & HTP Nominal";
+            bannerBg = "#14532D";
+            bannerFg = "#4ADE80";
+            pipTitle = "HTP OK";
+            pipColor = "#6CE5B1";
+        }
+
         if (inPipMode) {
             if (pipTitleView != null && pipStatsView != null) {
-                boolean connected = raw.contains("connected=1");
-                pipTitleView.setText(connected ? "HTP LIVE" : (BigModelService.isRunning ? "HTP READY" : "HTP IDLE"));
-                pipTitleView.setTextColor(Color.parseColor(connected ? "#6CE5B1" : "#FBBF24"));
-                String frames = extractStat(raw, "frames");
-                String avg = extractStat(raw, "avg");
-                String rx = extractStat(raw, "rx");
-                pipStatsView.setText(avg + "ms\nrx " + rx + "ms\n#" + frames);
+                pipTitleView.setText(pipTitle);
+                pipTitleView.setTextColor(Color.parseColor(pipColor));
+                if (connected) {
+                    pipStatsView.setText(String.format("%.1ffps %.0fms\nUSB %.1fms %.0fM\n#%d (%d drp)",
+                            fps, avgInfer, avgRx, mbps, frames, drops10));
+                } else {
+                    pipStatsView.setText(String.format("Idle\n#%d\nreconn %d", frames, reconn));
+                }
             }
             return;
         }
@@ -567,8 +693,28 @@ public class MainActivity extends Activity {
             overlayPermBtn.setVisibility(Settings.canDrawOverlays(this) ? View.GONE : View.VISIBLE);
         }
 
-        String activeLine = BigModelService.activeModelFile.isEmpty() ? "" : ("active=" + BigModelService.activeModelFile + "\n");
-        statsView.setText("Telemetry\n" + activeLine + raw.replace("|", "\n"));
+        if (healthView != null) {
+            healthView.setText(bannerText);
+            healthView.setBackgroundColor(Color.parseColor(bannerBg));
+            healthView.setTextColor(Color.parseColor(bannerFg));
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.append(String.format("Rate:   %.2f fps | Drops: %d (10s: %d) | #%d\n",
+                fps, drops, drops10, frames));
+        sb.append(String.format("USB:    rx %.1fms (max %.1fms) • %.0f Mbps [%s] | Reconn: %d\n",
+                avgRx, maxRx, mbps, usbTag, reconn));
+        sb.append(String.format("Phone:  infer %.1fms (max %.1fms) • %.0f%% of 50ms [%s]\n",
+                avgInfer, maxInfer, budgetPct, phoneTag));
+        sb.append(String.format("Gap10s: max %.1fms | Load: %.0fms | SHM: %s",
+                maxGap, loadMs, shm ? "ON" : "OFF"));
+        if (!BigModelService.activeModelFile.isEmpty()) {
+            sb.append("\nModel:  ").append(BigModelService.activeModelFile);
+        }
+        if (!errStr.isEmpty()) {
+            sb.append("\nError:  ").append(errStr);
+        }
+        statsView.setText(sb.toString());
 
         ModelCatalog.Entry sel = getSelectedEntry();
         boolean busy = BigModelService.isDownloading || BigModelService.isStarting;
@@ -641,5 +787,23 @@ public class MainActivity extends Activity {
         int start = idx + prefix.length();
         int end = raw.indexOf('|', start);
         return end < 0 ? raw.substring(start) : raw.substring(start, end);
+    }
+
+    private static long extractLong(String raw, String key, long defVal) {
+        try {
+            String s = extractStat(raw, key);
+            return "-".equals(s) ? defVal : Long.parseLong(s.trim());
+        } catch (Exception e) {
+            return defVal;
+        }
+    }
+
+    private static double extractDouble(String raw, String key, double defVal) {
+        try {
+            String s = extractStat(raw, key);
+            return "-".equals(s) ? defVal : Double.parseDouble(s.trim());
+        } catch (Exception e) {
+            return defVal;
+        }
     }
 }
